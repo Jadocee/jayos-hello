@@ -87,6 +87,23 @@ echo "note face unlock is off"
 EOF
 chmod +x "$BIN"/* "$WORK/sudo-rs" "$WORK/jayos-hello-root"
 
+# THE MACHINE'S OWN sudo, sudo-rs AND pkexec OUT OF REACH. The command takes
+# sudo-rs wherever one is installed, and a machine can have one beside sudo:
+# Arch's package installs it so, and on Ubuntu 26.04 it is the default sudo,
+# at /usr/bin/sudo-rs on GitHub's runner. With /usr/bin on the command's PATH,
+# that real one answered in place of the stand-ins, its listing named no rule
+# the suite wrote, and six cases read pkexec or nothing where sudo -n was
+# asked. So the command's PATH is the stand-ins, then links to every other
+# command the machine has, and none of the ones they stand in for.
+SYS="$WORK/sys"
+mkdir -p "$SYS"
+for f in /usr/bin/* /bin/*; do
+    n=${f##*/}
+    case "$n" in sudo|sudo-rs|pkexec|howdy|linux-enable-ir-emitter) continue ;; esac
+    [[ -e "$SYS/$n" || ! -x "$f" ]] || ln -s "$f" "$SYS/$n"
+done
+CMD_PATH="$BIN:$SYS"
+
 # AS SOMEBODY WHO IS NOT ROOT. The command runs a step itself where it is
 # root already, so a run of this suite as root would never reach sudo or
 # pkexec. There it runs the command as uid 65534 through setpriv, over a box
@@ -113,7 +130,7 @@ fix_modes() {
 # so no case is a terminal unless it asks for one.
 run() {
     fix_modes
-    ${AS[@]+"${AS[@]}"} env -i HOME="$WORK" USER=tester PATH="$BIN:/usr/bin:/bin" \
+    ${AS[@]+"${AS[@]}"} env -i HOME="$WORK" USER=tester PATH="$CMD_PATH" \
         JAYOS_HELLO_PAM_SERVICE="$SERVICE" JAYOS_HELLO_PAM_MODULES="$MODULE $WORK/lib2/pam_howdy.so" \
         JAYOS_HELLO_SHARE="$SHARE" JAYOS_HELLO_ROOT="$WORK/jayos-hello-root" JAYOS_HELLO_EMITTER="$EMITTER" \
         bash "$CLI" "$@" </dev/null
@@ -136,6 +153,13 @@ contract_list() { grep -vE '^[[:space:]]*(#|$)' "$1" | paste -sd' ' -; }
 calls() { local n=0; [[ -f "$CALLS" ]] && n=$(grep -cE -- "$1" "$CALLS"); echo "${n:-0}"; }
 
 reset() { rm -f "$CALLS" "$SERVICE" "$MODULE" "$WORK/models.txt" "$WORK/listing.txt" "$WORK/howdy.status" "$EMITTER"; }
+
+# ── the box ──────────────────────────────────────────────────────────────────
+echo
+echo "the box"
+check "the command's PATH finds the stand-ins' sudo and pkexec, and no sudo-rs of the machine's" \
+    "$BIN/sudo|$BIN/pkexec" \
+    "$(env -i PATH="$CMD_PATH" bash -c 'command -v sudo; command -v pkexec; command -v sudo-rs' | paste -sd'|' -)"
 
 # ── status ───────────────────────────────────────────────────────────────────
 echo
@@ -260,7 +284,7 @@ if command -v script >/dev/null 2>&1; then
     fix_modes
     # SHELL, since script(1) runs the command through it, and with none the
     # passwd entry's, which for uid 65534 is nologin.
-    ${AS[@]+"${AS[@]}"} env -i HOME="$WORK" USER=tester PATH="$BIN:/usr/bin:/bin" CLI="$CLI" SHELL=/bin/bash \
+    ${AS[@]+"${AS[@]}"} env -i HOME="$WORK" USER=tester PATH="$CMD_PATH" CLI="$CLI" SHELL=/bin/bash \
         JAYOS_HELLO_PAM_SERVICE="$SERVICE" JAYOS_HELLO_SHARE="$SHARE" \
         script -qec 'bash "$CLI" forget' /dev/null >/dev/null 2>&1
     check "in a terminal: sudo, which asks there, and no sudo -n" "sudo howdy clear" \
