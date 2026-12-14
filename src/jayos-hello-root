@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+#
+# jayos-hello-root -- face unlock's steps as root
+#
+#   jayos-hello-root device <device>    howdy's camera, a video device by its name
+#   jayos-hello-root service            the lock screen's face PAM service, where pam_howdy.so is
+#   jayos-hello-root off                the service removed, so the lock screen stops trying
+#
+# WHAT IT IS
+#
+# The three things face unlock does as root, and nothing else. The JayOS
+# shell's face unlock setup runs the first two through its root helper's
+# `hello` verb, under that helper's polkit action, so that the setup asks for
+# a password once for its whole install; `jayos-hello off` runs the third
+# through sudo or pkexec. They were that helper's own verbs, face-pam and
+# howdy-device, until face unlock's code moved here. Installed in
+# /usr/lib/jayos-hello, root's directory, as a program nobody runs by name.
+#
+# WHAT IT TRUSTS
+#
+# Nothing of the caller's. The service is this package's file under
+# /usr/share/jayos-hello, which pacman put there as root's, never text handed
+# in: a service the person could write would be theirs to say what the face
+# path lets through. The device is named by the person, since jayos-camera,
+# which finds it, is theirs, so it is taken only as a video node's name --
+# udev's stable name or /dev/videoN -- and only where that is a character
+# device; howdy is handed nothing else.
+#
+# WHAT IT PRINTS, AND WHAT IT EXITS
+#
+# One line a step, "note", "refused" or "failed" and the words, as the JayOS
+# root helper prints its own. 0 where the step did what it says, 1 where it
+# failed, 2 where it was refused before anything changed.
+#
+# Environment variables move the paths it reads and writes for
+# tests/shell/test-root.sh; none reaches it as root, since pkexec runs a
+# program in "a minimal known and safe environment" (pkexec(1)) and sudo's
+# env_reset keeps only its own short list.
+set -uo pipefail
+export LC_ALL=C
+
+PAM_DIR="${JAYOS_HELLO_PAM_DIR:-/etc/pam.d}"
+PAM_MODULES="${JAYOS_HELLO_PAM_MODULES:-/usr/lib/security/pam_howdy.so /lib/security/pam_howdy.so}"
+SHARE="${JAYOS_HELLO_SHARE:-/usr/share/jayos-hello}"
+EMITTER="${JAYOS_HELLO_EMITTER:-/usr/bin/linux-enable-ir-emitter}"
+DEV_ROOT="${JAYOS_HELLO_DEV_ROOT:-}"
+SERVICE_NAME=quickshell-lock-howdy
+
+refused() { printf 'refused %s\n' "$*"; exit 2; }
+note()    { printf 'note %s\n' "$*"; return 0; }
+failed()  { printf 'failed %s\n' "$*"; exit 1; }
+
+# The service this machine is given: the one that ships, or the same with
+# the infrared emitter's line above pam_howdy.so where linux-enable-ir-emitter
+# is installed. howdy-next has no emitter support of its own, and its
+# pam_howdy(8) runs that tool's `run` in a pam_exec line before pam_howdy.so;
+# a pam_exec of a program that is not there would be an error in the journal
+# at every look, so the line is only where the tool is. jayos-hello's status
+# picks the same file to say whether the one installed is current.
+service_source() {
+    if [[ -x "$EMITTER" ]]; then
+        printf '%s/pam/%s-emitter' "$SHARE" "$SERVICE_NAME"
+    else
+        printf '%s/pam/%s' "$SHARE" "$SERVICE_NAME"
+    fi
+}
+
+verb_service() {
+    local dest="$PAM_DIR/$SERVICE_NAME" module="" m src
+    (( $# == 0 )) || refused "service takes nothing: the service is this package's own"
+    for m in $PAM_MODULES; do
+        [[ -f "$m" ]] && { module="$m"; break; }
+    done
+    # The file's presence is what the lock screen reads, and a service over a
+    # module that is not there opens a PAM conversation nothing answers.
+    [[ -n "$module" ]] || refused "pam_howdy.so is not installed: howdy-next puts it in place"
+    src=$(service_source)
+    [[ -f "$src" ]] || failed "$src is not there: pacman -Qkk jayos-hello says which of its files are missing"
+    if [[ -f "$dest" ]] && cmp -s -- "$src" "$dest"; then
+        note "face unlock's PAM service is already in $dest"
+        return 0
+    fi
+    # A different file there is kept beside it first: an older one this
+    # package or the JayOS helper before it wrote, or one somebody edited.
+    if [[ -f "$dest" ]]; then
+        cp -a -- "$dest" "$dest.bak-$(date +%Y%m%d-%H%M%S)" || failed "could not keep a copy of $dest"
+        note "what was in $dest is kept beside it"
+    fi
+    # Written beside the destination and renamed over it, so the lock screen,
+    # which may open the service at any moment, reads the old file or the new
+    # one and never half of either.
+    install -Dm644 -- "$src" "$dest.new" || failed "could not write $dest"
+    mv -f -- "$dest.new" "$dest" || { rm -f -- "$dest.new"; failed "could not put the service in $dest"; }
+    if [[ -x "$EMITTER" ]]; then
+        note "face unlock's PAM service is in $dest, lighting the infrared emitter first"
+    else
+        note "face unlock's PAM service is in $dest"
+    fi
+}
+
+# howdy's camera: the one setting the setup decides (docs/HELLO.md says why
+# only that one). An infrared camera's /dev/videoN moves when it is replugged,
+# which is what udev's stable names are for.
+verb_device() {
+    local dev="${1:-}"
+    (( $# == 1 )) || refused "one device, as jayos-camera ir names it"
+    [[ "$dev" =~ ^/dev/(v4l/by-(id|path)/[A-Za-z0-9._:+-]+|video[0-9]+)$ ]] \
+        || refused "not the name of a video device: $dev"
+    [[ -c "$DEV_ROOT$dev" ]] || refused "$dev is not a video device on this machine"
+    command -v howdy >/dev/null 2>&1 || refused "howdy is not installed: howdy-next puts it in place"
+    howdy set device_path "$dev" || failed "howdy did not take $dev as its camera"
+    note "howdy will use $dev"
+}
+
+# The permanent off switch: the service PAM itself reads, removed. The shell's
+# faceUnlock setting is the one for an afternoon; this is the one for good,
+# and the setup's Install puts it back.
+verb_off() {
+    local dest="$PAM_DIR/$SERVICE_NAME"
+    (( $# == 0 )) || refused "off takes nothing"
+    if [[ ! -e "$dest" && ! -L "$dest" ]]; then
+        note "face unlock is already off: $dest is not there"
+        return 0
+    fi
+    rm -f -- "$dest" || failed "could not remove $dest"
+    note "face unlock is off: $dest is gone, and the face unlock setup puts it back"
+}
+
+verb="${1:-}"
+(( $# > 0 )) && shift
+# Root, or nothing: each verb writes where only root may, and one run as
+# somebody else would fail halfway with a message about permissions rather
+# than say why.
+(( EUID == 0 )) || refused "jayos-hello-root runs as root, through the shell's root helper, sudo or pkexec"
+case "$verb" in
+    device)  verb_device "$@" ;;
+    service) verb_service "$@" ;;
+    off)     verb_off "$@" ;;
+    *)       refused "usage: jayos-hello-root device <device> | service | off" ;;
+esac

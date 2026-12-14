@@ -1,0 +1,111 @@
+# A jayos-hello release's page, for a signed tag pushed with
+# tools/release.sh. The workflow holds no key and makes no tag: it checks the
+# tag it is handed -- signed by a key main's .github/allowed_signers lists, on
+# main, VERSION its version -- runs the package's check at the tag, and
+# publishes the release with its notes. docs/RELEASES.md is the account.
+#
+# Not run here: nothing in this repository has run on GitHub's runners.
+# tools/publish-release.sh, which every step calls, is run by
+# tests/shell/test-release.sh against scratch repositories and keys.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # The check, under a token that can only read. tools/check.sh runs every
+  # suite and each script they start, and a job holding the write token would
+  # hand it to all of them; a hosted runner's passwordless sudo can read a
+  # job's token out of the runner's memory. So the job that writes runs
+  # nothing of the tag's but publish-release.sh, after this one has passed.
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      # Every branch, so origin/main is there to check the tag against; the
+      # same pinned checkout JayOS's workflows use, at actions/checkout's
+      # newest release tag, v7.0.1, by the commit that tag names.
+      - name: Check out the tag, with every branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: The tag is signed by a listed key, on main, and VERSION's
+        env:
+          TAG: ${{ github.ref_name }}
+        run: tools/publish-release.sh verify "$TAG"
+
+      # What the check runs beside bash: python3, through which the PAM
+      # suite calls the system's libpam, and libpam itself with its modules,
+      # both on Ubuntu's runner image already; and a user namespace, in which
+      # the root steps' suite runs jayos-hello-root as root over a box of its
+      # own. Ubuntu 24.04 lets AppArmor refuse unprivileged user namespaces
+      # (kernel.apparmor_restrict_unprivileged_userns), which leaves that
+      # suite with nothing to run as root and counts its cases not exercised;
+      # the runner's own sudo lifts the restriction for this job alone.
+      - name: User namespaces, for the root steps' suite
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      # ShellCheck, which tools/check.sh holds every script to, with
+      # --extended-analysis=false, an option ShellCheck took from 0.10.0:
+      # Ubuntu 24.04's archive carries 0.9.0, which refuses it, and the check
+      # would end as not run. So ShellCheck's own newest release, 0.12.0, from
+      # its GitHub release, held to the sha256 its archive has there; a
+      # different archive under that address stops the release here.
+      - name: ShellCheck 0.12.0, which the check runs
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/shellcheck.tar.xz" \
+            https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz
+          echo "28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754  $RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/shellcheck-v0.12.0" >> "$GITHUB_PATH"
+
+      - name: The package's check, at the tag
+        run: tools/check.sh
+
+  # The release's page, once the check has passed: the tag verified again,
+  # since this job checks it out afresh, then the notes and the publish.
+  publish:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the tag, with every branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: The tag is still signed by a listed key, on main, and VERSION's
+        env:
+          TAG: ${{ github.ref_name }}
+        run: tools/publish-release.sh verify "$TAG"
+
+      - name: The notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: tools/publish-release.sh notes "$TAG" >"$RUNNER_TEMP/notes.md"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: tools/publish-release.sh publish "$TAG" "$RUNNER_TEMP/notes.md"

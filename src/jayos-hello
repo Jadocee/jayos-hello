@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+#
+# jayos-hello -- face unlock for the JayOS shell's lock screen, through howdy
+#
+#   jayos-hello status          JSON: howdy, its module, the lock's service, a face
+#   jayos-hello trust           whether the two files the lock screen needs are safe
+#   jayos-hello enrol [label]   add a face model (opens the camera; needs root)
+#   jayos-hello test            what the camera sees right now (needs root)
+#   jayos-hello forget          remove every face model of this user (needs root)
+#   jayos-hello off             remove the lock screen's face PAM service (needs root)
+#   jayos-hello version         this package's version
+#
+# The JayOS shell runs this through its face-unlock.sh, which adds what its own
+# infrared probe says of the camera to `status` and opens the face unlock
+# setup; docs/HELLO.md is the account, and contract/README.md what the shell
+# may rely on.
+#
+# THERE ARE TWO OFF SWITCHES AND THEY ARE NOT THE SAME.
+#
+# The shell's `faceUnlock` setting stops the lock screen from ATTEMPTING a
+# look. It needs no root, and it is what you want for an afternoon. `off` here
+# removes /etc/pam.d/quickshell-lock-howdy, which is what PAM and the shell
+# agree on and is what you want for good. There is deliberately no `on`:
+# deciding that this machine has face unlock is the shell's face unlock
+# setup's, which somebody opens and nothing else does; it gives howdy the
+# camera and writes the service through jayos-hello-root.
+#
+# A STATUS READ MUST NOT PROMPT. A settings page polls, and a page that asks
+# for a password to draw itself is a page you close. So `status` asks root
+# only with `sudo -n`, and says what it could not read is unknown rather than
+# asking. The prompt belongs to enrol, test, forget and off, which somebody
+# asked for.
+#
+# THE ONE THING THIS CANNOT SEE WITHOUT ROOT is whether a face is enrolled.
+# howdy keeps its models in /etc/howdy/models, root-owned and unreadable to the
+# session -- deliberately, and it refuses to load them if that is ever not true
+# (howdy-next, storage/user_model_readiness.cpp). So `enrolled` is one of three
+# answers, yes, no and unknown, and unknown is what a machine with no
+# passwordless rule gets. It is not no.
+#
+# Exit status: status, trust and version 0; enrol, test, forget and off what
+# the step they run exits, 1 where howdy is not installed; an unknown verb 2,
+# with the usage on stderr.
+
+set -uo pipefail
+
+# The version, which `version` prints and `status` says: VERSION's, and the
+# recipe's pkgver, which tests/shell/test-packaging.sh holds the three to.
+VERSION_TEXT=1.0.0
+
+SERVICE="${JAYOS_HELLO_PAM_SERVICE:-/etc/pam.d/quickshell-lock-howdy}"
+MODULES="${JAYOS_HELLO_PAM_MODULES:-/usr/lib/security/pam_howdy.so /lib/security/pam_howdy.so}"
+SHARE="${JAYOS_HELLO_SHARE:-/usr/share/jayos-hello}"
+ROOT_PROGRAM="${JAYOS_HELLO_ROOT:-/usr/lib/jayos-hello/jayos-hello-root}"
+EMITTER="${JAYOS_HELLO_EMITTER:-/usr/bin/linux-enable-ir-emitter}"
+
+# The module, in the two places a distribution puts it.
+howdy_module() {
+    local m
+    for m in $MODULES; do
+        [[ -f "$m" ]] && { printf '%s' "$m"; return 0; }
+    done
+    return 1
+}
+
+# Whether a path is root-owned and not group- or world-writable: the test the
+# lock screen makes before it will open the service, repeated here so that
+# status can say WHICH of the two failed rather than just that something did.
+#
+# A POSITIVE TEST. An earlier version asked whether `find -perm /go+w` printed
+# nothing -- which is also what happens when find is missing, the path is
+# unreadable, or find fails for any other reason, and every one of those read
+# as safe, on the check standing between a session and a PAM module that says
+# yes to everybody. This asserts the owner and the mode, and a stat that does
+# not answer is a refusal.
+root_owned() {
+    local owner mode
+    [[ -e "$1" ]] || return 1
+    owner=$(stat -c %u -- "$1" 2>/dev/null) || return 1
+    mode=$(stat -c %a -- "$1" 2>/dev/null) || return 1
+    [[ "$owner" == "0" ]] || return 1
+    # %a is three digits, or four where a special bit is set; anything else is
+    # not an answer.
+    [[ "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+    (( (8#$mode & 0022) == 0 ))
+}
+
+# sudo-rs where it is installed beside sudo, as Arch packages it, else sudo,
+# which on CachyOS is sudo-rs: both take -n and the doubled -l asked below.
+root_bin() {
+    if command -v sudo-rs >/dev/null 2>&1; then printf 'sudo-rs'; else printf 'sudo'; fi
+}
+
+# Whether sudo runs <command> for this user with no password: the long
+# listing prints the rule's tags, so NOPASSWD shows, where `sudo -n true`
+# cannot tell "permitted with no password" from a blanket rule that asks.
+# Read from a process substitution, not a pipe: grep -q leaves at the first
+# match, and under pipefail the producer killed by the SIGPIPE would make a
+# match read as none.
+sudo_free() {
+    local ask
+    ask=$(root_bin)
+    command -v "$ask" >/dev/null 2>&1 || return 1
+    grep -qi 'NOPASSWD\|!authenticate' < <("$ask" -n -l -l "$@" 2>/dev/null)
+}
+
+# Run a command as root, choosing how to ask: root already; sudo in a
+# terminal, where it can print its prompt where somebody is looking; sudo
+# where a rule needs no password; else pkexec, which puts a dialog on screen.
+# sudo from a window has nowhere to ask, and pkexec in a terminal throws a
+# dialog at somebody watching a shell.
+as_root() {
+    local ask
+    if (( EUID == 0 )); then
+        "$@"
+        return
+    fi
+    ask=$(root_bin)
+    if command -v "$ask" >/dev/null 2>&1; then
+        if [[ -t 0 ]]; then
+            "$ask" "$@"
+            return
+        fi
+        if sudo_free "$@"; then
+            "$ask" -n "$@"
+            return
+        fi
+    fi
+    if command -v pkexec >/dev/null 2>&1; then
+        pkexec "$@"
+        return
+    fi
+    echo "jayos-hello: nothing here can ask for root: no terminal for sudo, and no pkexec" >&2
+    return 1
+}
+
+# yes | no | unknown
+#
+# `howdy list --plain` prints a CSV row a model and nothing at all where there
+# are none, so its output is the answer; it needs root to read the models at
+# all. Whether sudo would ask is answered first and separately: `sudo -n`
+# refusing for want of a password and `howdy list` finding no model both exit
+# 1, and reading the first as the second tells somebody their face is not
+# enrolled when it is, the one wrong answer this must not give.
+enrolled_state() {
+    local listing
+    command -v howdy >/dev/null 2>&1 || { printf 'no'; return; }
+    sudo_free howdy || { printf 'unknown'; return; }
+    listing=$("$(root_bin)" -n howdy list --plain -U "${USER:-$(id -un)}" 2>/dev/null)
+    if [[ -n "$listing" ]]; then printf 'yes'; else printf 'no'; fi
+}
+
+# The service this machine is given (jayos-hello-root's service_source): the
+# one that ships, or with the emitter's line where the emitter tool is.
+service_source() {
+    if [[ -x "$EMITTER" ]]; then
+        printf '%s/pam/quickshell-lock-howdy-emitter' "$SHARE"
+    else
+        printf '%s/pam/quickshell-lock-howdy' "$SHARE"
+    fi
+}
+
+# yes | no | unknown: whether the service installed is the one jayos-hello-root
+# writes on this machine now. No service is no; a package file that cannot be
+# read is unknown, since nothing was compared. A service with the emitter's
+# line where the tool is gone is no, so the setup writes it again: its
+# pam_exec would name a program that is not there at every look.
+service_current() {
+    local src
+    [[ -f "$SERVICE" ]] || { printf 'no'; return; }
+    src=$(service_source)
+    [[ -r "$src" && -r "$SERVICE" ]] || { printf 'unknown'; return; }
+    if cmp -s -- "$src" "$SERVICE"; then printf 'yes'; else printf 'no'; fi
+}
+
+# true or false, by whether <command...> succeeds; what it prints is not part of
+# the answer (`command -v` prints the path it found).
+json_bool() { if "$@" >/dev/null 2>&1; then printf true; else printf false; fi; }
+
+# A string as JSON: the paths here are root's or this package's, but a path
+# moved for a test can hold anything, and an answer that does not parse is a
+# page that says nothing.
+json_string() {
+    local s=$1
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\n'/\\n}
+    s=${s//$'\t'/\\t}
+    printf '"%s"' "$s"
+}
+
+status() {
+    local module="" module_ok=false service_ok=false enrolled ready=false
+    module=$(howdy_module) || module=""
+    [[ -n "$module" ]] && root_owned "$module" && module_ok=true
+    root_owned "$SERVICE" && service_ok=true
+    enrolled=$(enrolled_state)
+    # Everything the lock screen checks itself, and a face to compare against.
+    # False where enrolled is unknown, since "could not tell" is not yes.
+    [[ "$service_ok" == true && "$module_ok" == true && "$enrolled" == yes ]] && ready=true
+    printf '{"hello":true,"version":%s,' "$(json_string "$VERSION_TEXT")"
+    printf '"installed":%s,' "$(json_bool command -v howdy)"
+    printf '"module":%s,"moduleTrusted":%s,' "$(json_string "$module")" "$module_ok"
+    printf '"service":%s,' "$(json_string "$SERVICE")"
+    printf '"serviceInstalled":%s,' "$(json_bool test -f "$SERVICE")"
+    printf '"serviceTrusted":%s,' "$service_ok"
+    printf '"serviceCurrent":"%s",' "$(service_current)"
+    printf '"emitter":%s,' "$(json_bool test -x "$EMITTER")"
+    printf '"enrolled":"%s","ready":%s}\n' "$enrolled" "$ready"
+}
+
+# The two files the lock screen will not work without, each trusted, not, or
+# missing: the question the lock screen's own probe asks, answered so that a
+# person can ask it too.
+trust() {
+    local module f
+    module=$(howdy_module) || module=""
+    for f in "$SERVICE" "$module"; do
+        if [[ -z "$f" ]]; then
+            echo "missing: pam_howdy.so"
+        elif root_owned "$f"; then
+            echo "trusted: $f"
+        elif [[ -e "$f" ]]; then
+            echo "untrusted: $f"
+        else
+            echo "missing: $f"
+        fi
+    done
+}
+
+need_howdy() {
+    command -v howdy >/dev/null 2>&1 && return 0
+    echo "jayos-hello: howdy is not installed; the shell's face unlock setup installs it" >&2
+    return 1
+}
+
+usage() {
+    echo "usage: jayos-hello status | trust | enrol [label] | test | forget | off | version" >&2
+    exit 2
+}
+
+case "${1:-status}" in
+    status) status ;;
+    trust) trust ;;
+    enrol)
+        # howdy add opens the camera, counts down and needs a face in front of
+        # it, so the shell runs this in a terminal. The label is passed only
+        # where one was given: `howdy add ""` is one empty argument, which is
+        # not the same as none, and howdy may refuse it.
+        need_howdy || exit 1
+        if [[ -n "${2:-}" ]]; then as_root howdy add "$2"; else as_root howdy add; fi
+        ;;
+    test)
+        need_howdy || exit 1
+        as_root howdy test
+        ;;
+    forget)
+        need_howdy || exit 1
+        as_root howdy clear
+        ;;
+    off)
+        if [[ ! -e "$SERVICE" ]]; then
+            echo "face unlock is already off ($SERVICE is not there)"
+            exit 0
+        fi
+        as_root "$ROOT_PROGRAM" off
+        ;;
+    version) printf '%s\n' "$VERSION_TEXT" ;;
+    *) usage ;;
+esac
