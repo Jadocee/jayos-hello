@@ -90,6 +90,14 @@ the lock screen's face service -- with `version` added, the service's two forms
 shipped as files where the helper carried them as text, and a service with
 the emitter's line where the tool is gone read as not current.
 
+1.0.1 changes no code. v1.0.0's release workflow failed six cases of
+`tests/shell/test-cli.sh` on GitHub's Ubuntu 26.04 runner, whose default sudo
+is sudo-rs at `/usr/bin/sudo-rs`: the command takes sudo-rs wherever one is
+installed, and with `/usr/bin` on its `PATH` it reached that real one in
+place of the suite's stand-ins. The workflow checks the tag's own commit, so
+v1.0.0 was never published; 1.0.1 is its code, with the suite's `PATH` holding
+the stand-ins and no command they stand in for.
+
 ## What has run, and what has only been read
 
 Run, in an Ubuntu 24.04 container that is not Arch, as root and as uid 65534:

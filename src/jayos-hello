@@ -46,7 +46,7 @@ set -uo pipefail
 
 # The version, which `version` prints and `status` says: VERSION's, and the
 # recipe's pkgver, which tests/shell/test-packaging.sh holds the three to.
-VERSION_TEXT=1.0.0
+VERSION_TEXT=1.0.1
 
 SERVICE="${JAYOS_HELLO_PAM_SERVICE:-/etc/pam.d/quickshell-lock-howdy}"
 MODULES="${JAYOS_HELLO_PAM_MODULES:-/usr/lib/security/pam_howdy.so /lib/security/pam_howdy.so}"
