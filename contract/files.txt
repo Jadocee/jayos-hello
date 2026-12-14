@@ -1,0 +1,19 @@
+# Every path the jayos-hello package installs, relative to /, one a line.
+# Written by hand: the package's promise of where things are, which JayOS
+# reads to find its command, the root steps its root helper runs, and the
+# service those steps copy. A test, tests/shell/test-packaging.sh, runs
+# packaging/steps.sh's package verb and holds what it installs to this list
+# exactly, both ways.
+usr/bin/jayos-hello
+usr/lib/jayos-hello/jayos-hello-root
+usr/share/jayos-hello/contract/README.md
+usr/share/jayos-hello/contract/VERSION
+usr/share/jayos-hello/contract/files.txt
+usr/share/jayos-hello/contract/root-verbs.txt
+usr/share/jayos-hello/contract/runtime.txt
+usr/share/jayos-hello/contract/status-keys.txt
+usr/share/jayos-hello/contract/steps.txt
+usr/share/jayos-hello/contract/verbs.txt
+usr/share/jayos-hello/pam/quickshell-lock-howdy
+usr/share/jayos-hello/pam/quickshell-lock-howdy-emitter
+usr/share/licenses/jayos-hello/LICENSE

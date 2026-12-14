@@ -1,0 +1,70 @@
+#%PAM-1.0
+#
+# Face unlock's authentication stack. ONE MODULE, ON PURPOSE.
+#
+# Written to /etc/pam.d/quickshell-lock-howdy by jayos-hello-root's `service`
+# verb, which the JayOS shell's face unlock setup runs, and only where
+# pam_howdy.so is actually present; no installer writes it. It is this
+# package's own file, /usr/share/jayos-hello/pam/quickshell-lock-howdy,
+# copied, and quickshell-lock-howdy-emitter beside it is the same with the
+# infrared emitter's line, which a machine with linux-enable-ir-emitter is
+# given. The shell's lock screen opens it as a SECOND, parallel PAM
+# conversation beside the password one, so this file is never in the path of
+# typing a password.
+#
+# WHY NOT A LINE IN quickshell-lock, WHICH IS SHORTER AND IS WHAT pam_howdy(8)
+# DOCUMENTS.
+#
+# Two reasons, and the second is the one that decided it.
+#
+#   Behaviour. pam_howdy blocks for up to `video.timeout` seconds looking at
+#   the camera. Put above pam_unix in the password stack -- which is where it
+#   has to go, since below it the password has already been checked -- every
+#   lock would stall for four seconds before the field would accept anything.
+#
+#   Blast radius. A module that hangs, a camera whose driver wedges the open, a
+#   Howdy upgrade that breaks: any of those in the password stack takes the
+#   only way into the session with it, and the recovery is a TTY. Two
+#   conversations means the password stack stays byte for byte what it was.
+#
+# THERE IS NO pam_faillock HERE, AND THAT IS THE POINT.
+#
+# faillock's tally is per USER, not per service, so a face that is not
+# recognised would spend the same ten attempts a mistyped password spends --
+# and the lock screen looks for a face on its own as it is shown. A few locks
+# over an empty room would lock you out of your own password. Leaving faillock
+# out of this stack keeps the two budgets separate.
+#
+# The honest other half: a successful face unlock does not CLEAR a password
+# tally either. With `deny=10 unlock_time=120` in quickshell-lock that is at
+# most a two-minute wait, and it is the conservative direction to be wrong in.
+#
+# The attempt budget for the camera lives in the lock screen instead: ten
+# looks a lock, which nothing on the lock screen resets.
+#
+# WHAT STOPS THIS BEING A WAY IN
+#
+# Not this file. `howdy` refuses to load a face model unless /etc/howdy/models
+# and the model in it are root-owned and not group- or world-writable
+# (howdy-next, howdy/src/storage/user_model_readiness.cpp), and the lock
+# screen refuses to open this service at all unless this file and
+# pam_howdy.so are both root-owned and not group- or world-writable. Between
+# them, session code cannot enrol a face everyone matches or swap in a module
+# that always says yes.
+#
+# And face recognition is weaker than a password -- howdy(1) says so in its own
+# SECURITY NOTES, and a photograph or a sufficiently similar face can defeat
+# it. That is why this is one of two ways in and never the only one, why the
+# password field is on screen the whole time, and why this package's
+# docs/HELLO.md says it before it says anything else.
+
+# `required` rather than `sufficient`: this stack has exactly one module, so
+# the stack's answer is that module's answer, and `sufficient` would only
+# obscure it. No `workaround=` argument, which selects the off behaviour --
+# the workarounds exist to stop a password prompt this service does not have.
+auth       required                    pam_howdy.so
+
+# The account phase has to resolve for PAM to return success. Delegated to the
+# system stack rather than reimplemented, so an expired or disabled account is
+# refused by the face path exactly as it is by the password one.
+account    include                     system-local-login
